@@ -165,7 +165,8 @@ class SimmerClient:
         private_key: Optional[str] = None,
         ows_wallet: Optional[str] = None,
         live: bool = True,
-        starting_balance: float = 10_000.0
+        starting_balance: float = 10_000.0,
+        strict_marks: bool = False,
     ):
         """
         Initialize the Simmer client.
@@ -212,6 +213,23 @@ class SimmerClient:
                 environment variable.
 
                 Priority: ows_wallet param > OWS_WALLET env > WALLET_PRIVATE_KEY env
+            strict_marks: If True (default False), refuse to fall back to a
+                0.5 mark price when ``get_market_context`` fails or a market
+                response is missing both ``external_price_yes`` and
+                ``current_probability``.  Affects paper-mode reads and fills:
+
+                * ``_get_paper_positions``: raises
+                  ``RuntimeError`` instead of silently using ``price_yes=0.5``,
+                  so callers can mark the snapshot invalid rather than
+                  recording fake unrealized PnL.
+                * ``_paper_trade``: returns a failed ``TradeResult`` instead
+                  of executing at the 0.5 fallback fill price.
+
+                Use this when running RL training or any signal-sensitive
+                workflow where a fake 0.5 mark would corrupt the reward /
+                P&L signal.  Default ``False`` preserves the legacy
+                behaviour for interactive users who would rather see ``0.5``
+                than crash.
         """
         if venue not in self.VENUES:
             raise ValueError(f"Invalid venue '{venue}'. Must be one of: {self.VENUES}")
@@ -233,6 +251,7 @@ class SimmerClient:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.venue = venue
+        self.strict_marks = bool(strict_marks)
         if not os.environ.get("TRADING_VENUE"):
             logger.info(
                 "TRADING_VENUE not set, using venue='%s'. "
@@ -1466,7 +1485,20 @@ class SimmerClient:
             )
 
         market = ctx["market"]
-        mid_price = float(market.get("external_price_yes") or market.get("current_probability") or 0.5)
+        raw_mid = market.get("external_price_yes") or market.get("current_probability")
+        if raw_mid is None:
+            if self.strict_marks:
+                return TradeResult(
+                    success=False, market_id=market_id, side=side,
+                    error=(
+                        "strict_marks=True: market context missing both "
+                        "external_price_yes and current_probability; "
+                        "refusing to fall back to 0.5 fill price"
+                    ),
+                    simulated=True,
+                )
+            raw_mid = 0.5
+        mid_price = float(raw_mid)
         if side == "no":
             mid_price = 1.0 - mid_price
         mid_price = max(mid_price, 0.001)  # Floor to avoid division by zero
@@ -1532,26 +1564,52 @@ class SimmerClient:
     # ==========================================
 
     def _get_paper_positions(self) -> List[Position]:
-        """Build Position list from in-memory paper portfolio."""
+        """Build Position list from in-memory paper portfolio.
+
+        When ``self.strict_marks`` is True, raises ``RuntimeError`` if any
+        open position's market context cannot be fetched or returns a
+        response missing both ``external_price_yes`` and
+        ``current_probability``.  This prevents silently reporting unrealized
+        PnL computed from the legacy 0.5 fallback mark, which corrupts the
+        reward signal for RL training and any other signal-sensitive
+        consumer.  Default (False) preserves the legacy behaviour.
+        """
         positions = []
         for mid, pos in self._paper_portfolio.positions.items():
             if pos.shares_yes <= 0 and pos.shares_no <= 0:
                 continue
-            # Fetch live price for current value estimate
-            price_yes = 0.5
+            # Fetch live price for current value estimate.
+            price_yes: Optional[float] = None
             question = mid
+            ctx_error: Optional[BaseException] = None
             try:
                 ctx = self.get_market_context(mid)
-                if ctx and "market" in ctx:
-                    m = ctx["market"]
-                    price_yes = float(
-                        m.get("external_price_yes")
-                        or m.get("current_probability")
-                        or 0.5
+            except Exception as e:
+                ctx_error = e
+                ctx = None
+            if ctx_error is None and ctx and "market" in ctx:
+                m = ctx["market"]
+                raw = m.get("external_price_yes") or m.get("current_probability")
+                if raw is not None:
+                    price_yes = float(raw)
+                question = m.get("question", mid)
+
+            if price_yes is None:
+                if self.strict_marks:
+                    if ctx_error is not None:
+                        raise RuntimeError(
+                            f"strict_marks=True: get_market_context({mid}) "
+                            f"failed ({ctx_error!r}); refusing to mark "
+                            f"position at 0.5 fallback price"
+                        )
+                    raise RuntimeError(
+                        f"strict_marks=True: market_context for {mid} returned "
+                        "no usable price (external_price_yes and "
+                        "current_probability both missing); refusing to mark "
+                        "position at 0.5 fallback price"
                     )
-                    question = m.get("question", mid)
-            except Exception:
-                pass
+                price_yes = 0.5  # legacy behaviour
+
             current_value = (pos.shares_yes * price_yes) + (pos.shares_no * (1 - price_yes))
             pnl = current_value - pos.total_cost
             positions.append(Position(
