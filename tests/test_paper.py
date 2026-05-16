@@ -126,6 +126,9 @@ def test_summary_structure():
     s = p.summary()
     assert s["starting_balance"] == 500
     assert s["balance"] == 495
+    assert s["ledger_cash"] == 495
+    assert s["ledger_consistent"] is True
+    assert s["trading_allowed"] is True
     assert s["open_positions"] == 1
     assert s["settled_positions"] == 0
     assert "m1" in s["positions"]
@@ -206,3 +209,61 @@ def test_spread_sell_at_bid():
     p.log_trade("m1", "yes", "sell", shares=100, cost=49, price=0.49)
     # Balance: 10000 - 50 + 49 = 9999 (loss from spread)
     assert p.balance == pytest.approx(9999)
+
+
+def test_sell_yes_does_not_change_no_leg_on_same_market():
+    p = PaperPortfolio(starting_balance=1000)
+    p.log_trade("m1", "yes", "buy", shares=100, cost=40, price=0.40, outcome_token_id="yes-token")
+    p.log_trade("m1", "no", "buy", shares=80, cost=32, price=0.40, outcome_token_id="no-token")
+    no_before = p.get_position("m1", outcome_token_id="no-token")
+    no_shares_before = no_before.shares_no
+    no_cost_before = no_before.cost_no
+
+    p.log_trade("m1", "yes", "sell", shares=25, cost=15, price=0.60, outcome_token_id="yes-token")
+
+    yes_after = p.get_position("m1", outcome_token_id="yes-token")
+    no_after = p.get_position("m1", outcome_token_id="no-token")
+    assert yes_after.shares_yes == pytest.approx(75)
+    assert no_after.shares_no == pytest.approx(no_shares_before)
+    assert no_after.cost_no == pytest.approx(no_cost_before)
+
+
+def test_ledger_cash_equals_state_after_buy():
+    p = PaperPortfolio(starting_balance=10000)
+    p.log_trade("m1", "yes", "buy", shares=125, cost=50, price=0.40)
+    s = p.summary()
+    assert s["ledger_cash"] == pytest.approx(9950)
+    assert s["balance_state"] == pytest.approx(9950)
+    assert s["ledger_consistent"] is True
+
+
+def test_sell_realized_trading_pnl_and_cash_consistency():
+    p = PaperPortfolio(starting_balance=10000)
+    p.log_trade("m1", "yes", "buy", shares=100, cost=50, price=0.50)
+    p.log_trade("m1", "yes", "sell", shares=100, cost=60, price=0.60)
+    s = p.summary()
+    assert s["ledger_cash"] == pytest.approx(10010)
+    assert s["realized_trading_pnl"] == pytest.approx(10)
+    assert s["settlement_pnl"] == pytest.approx(0)
+    assert s["realized_pnl"] == pytest.approx(10)
+
+
+def test_settlement_pnl_not_double_counted():
+    p = PaperPortfolio(starting_balance=10000)
+    p.log_trade("m1", "yes", "buy", shares=100, cost=50, price=0.50)
+    p.settle("m1", "yes")
+    s = p.summary()
+    assert s["ledger_cash"] == pytest.approx(10050)
+    assert s["realized_trading_pnl"] == pytest.approx(0)
+    assert s["settlement_pnl"] == pytest.approx(50)
+    assert s["realized_pnl"] == pytest.approx(50)
+
+
+def test_summary_flags_cash_state_divergence():
+    p = PaperPortfolio(starting_balance=1000)
+    p.log_trade("m1", "yes", "buy", shares=10, cost=5, price=0.50)
+    p.balance += 1.0  # Corrupt in-memory state to simulate divergence.
+    s = p.summary()
+    assert s["ledger_consistent"] is False
+    assert s["trading_allowed"] is False
+    assert "LEDGER_CASH_STATE_MISMATCH" in s["accounting_errors"]
