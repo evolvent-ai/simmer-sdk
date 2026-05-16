@@ -10,6 +10,8 @@ import sys
 import time
 import logging
 import requests
+from copy import deepcopy
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
 
@@ -88,6 +90,7 @@ class TradeResult:
     side: str = ""
     venue: str = "sim"  # "sim", "polymarket", or "kalshi"
     shares_bought: float = 0  # Actual shares filled (for Polymarket, assumes full fill if matched)
+    shares_sold: float = 0  # Shares sold (sell orders only)
     shares_requested: float = 0  # Shares requested (for partial fill detection)
     order_status: Optional[str] = None  # Polymarket order status: "matched", "live", "delayed"
     cost: float = 0  # Cost in $SIM (simmer) or USDC (polymarket/kalshi)
@@ -97,6 +100,32 @@ class TradeResult:
     simulated: bool = False  # True for paper trades (dry-run with real prices)
     skip_reason: Optional[str] = None  # Why trade was skipped (e.g. "conflicts skipped")
     fill_status: str = "unknown"  # Server fill status: "filled", "submitted", "unconfirmed", "failed"
+    limit_price: Optional[float] = None
+    simulated_bid: Optional[float] = None
+    simulated_ask: Optional[float] = None
+
+    @property
+    def avg_price(self) -> float:
+        """Average fill price per share. Returns 0.0 if unfilled."""
+        if self.shares_bought > 0:
+            return self.cost / self.shares_bought
+        if self.shares_sold > 0:
+            return self.cost / self.shares_sold
+        return 0.0
+
+    @property
+    def cash_spent(self) -> float:
+        """Cash spent on buy fills."""
+        if self.shares_bought > 0:
+            return self.cost
+        return 0.0
+
+    @property
+    def proceeds(self) -> float:
+        """Cash proceeds from sell fills."""
+        if self.shares_sold > 0:
+            return self.cost
+        return 0.0
 
     @property
     def fully_filled(self) -> bool:
@@ -165,8 +194,7 @@ class SimmerClient:
         private_key: Optional[str] = None,
         ows_wallet: Optional[str] = None,
         live: bool = True,
-        starting_balance: float = 10_000.0,
-        strict_marks: bool = False,
+        starting_balance: float = 10_000.0
     ):
         """
         Initialize the Simmer client.
@@ -213,23 +241,6 @@ class SimmerClient:
                 environment variable.
 
                 Priority: ows_wallet param > OWS_WALLET env > WALLET_PRIVATE_KEY env
-            strict_marks: If True (default False), refuse to fall back to a
-                0.5 mark price when ``get_market_context`` fails or a market
-                response is missing both ``external_price_yes`` and
-                ``current_probability``.  Affects paper-mode reads and fills:
-
-                * ``_get_paper_positions``: raises
-                  ``RuntimeError`` instead of silently using ``price_yes=0.5``,
-                  so callers can mark the snapshot invalid rather than
-                  recording fake unrealized PnL.
-                * ``_paper_trade``: returns a failed ``TradeResult`` instead
-                  of executing at the 0.5 fallback fill price.
-
-                Use this when running RL training or any signal-sensitive
-                workflow where a fake 0.5 mark would corrupt the reward /
-                P&L signal.  Default ``False`` preserves the legacy
-                behaviour for interactive users who would rather see ``0.5``
-                than crash.
         """
         if venue not in self.VENUES:
             raise ValueError(f"Invalid venue '{venue}'. Must be one of: {self.VENUES}")
@@ -251,7 +262,6 @@ class SimmerClient:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.venue = venue
-        self.strict_marks = bool(strict_marks)
         if not os.environ.get("TRADING_VENUE"):
             logger.info(
                 "TRADING_VENUE not set, using venue='%s'. "
@@ -425,15 +435,6 @@ class SimmerClient:
                 self._process_risk_alerts()
             except Exception as e:
                 logger.warning("Risk alert check failed: %s", e)
-
-        # Server-side SDK version compatibility check (fail-quiet).
-        # Emits DeprecationWarning if the server says this SDK version is
-        # deprecated or blocked.  One call per client instance, no re-check.
-        try:
-            from .version_check import check_server_version_compatibility
-            check_server_version_compatibility(self.base_url, _sdk_version, self._session)
-        except Exception as e:
-            logger.debug("SDK version check setup error — ignoring: %s", e)
 
     def __repr__(self):
         return f"SimmerClient(venue={self.venue!r}, base_url={self.base_url!r})"
@@ -1253,7 +1254,14 @@ class SimmerClient:
         # Paper trading: simulate with real prices (no live API calls)
         if not self.live:
             return self._paper_trade(
-                market_id, side, amount, shares, action, effective_venue
+                market_id,
+                side,
+                amount,
+                shares,
+                action,
+                effective_venue,
+                price=price,
+                order_type=order_type,
             )
 
         # Position conflict checks (buy only — sells always allowed)
@@ -1389,7 +1397,8 @@ class SimmerClient:
                 market_id=d.get("market_id", market_id),
                 side=d.get("side", side),
                 venue=effective_venue,
-                shares_bought=d.get("shares_bought", 0),
+                shares_bought=d.get("shares_bought", 0) if action == "buy" else 0,
+                shares_sold=d.get("shares_sold", 0) if action == "sell" else 0,
                 shares_requested=d.get("shares_requested", 0),
                 order_status=d.get("order_status"),
                 cost=d.get("cost", 0),
@@ -1400,6 +1409,35 @@ class SimmerClient:
             )
 
         result = _build_result(data)
+
+        # Validate avg_price for live buys with filled shares.
+        # Catches server-side pricing anomalies (Bug #1/#3 from BUG_REPORT):
+        #   - avg_price < 0.005: server returned sub-tick price (e.g. $0.001 for NO at p=0.80)
+        #     → $10 buys 10,000+ shares, single-trade PnL can hit +$9,990
+        #   - avg_price > 0.995: server returned >$1 price (impossible for binary markets)
+        #     → $10 buys only a few shares, silently destroys capital
+        # Both are caused by the LMSR solver converging to the wrong root or
+        # hitting a MIN_TICK fallback without checking if the result is sane.
+        # The trade is marked as failed with a clear reason so the caller
+        # can handle it explicitly, rather than silently propagating phantom P&L.
+        if (result.success and result.shares_bought > 0
+                and self.live and action == "buy"):
+            ap = result.avg_price
+            if ap > 0 and (ap < 0.005 or ap > 0.995):
+                _err_msg = (
+                    f"Pricing anomaly: avg_price={ap:.4f}, cost={result.cost:.2f}, "
+                    f"shares={result.shares_bought:.2f} "
+                    f"(valid range for binary markets: 0.005-0.995). "
+                    f"The server LMSR solver returned an invalid fill price. "
+                    f"Trade on {market_id} side={side} has been rejected."
+                )
+                logger.error(_err_msg)
+                result = TradeResult(
+                    success=False, market_id=market_id, side=side,
+                    venue=effective_venue,
+                    error=_err_msg,
+                    fill_status="failed",
+                )
 
         # Auto-recover from stale CLOB creds (Polymarket rotated server-side or
         # rejected our cached creds). Only relevant for external/OWS Polymarket
@@ -1456,8 +1494,177 @@ class SimmerClient:
     # Real Polymarket spreads are typically 1-3 cents; 1 cent per side is
     # conservative.  Overridden when the market returns ``spread_cents``.
     _POLY_PAPER_DEFAULT_HALF_SPREAD = 0.01
+    _PAPER_PRICE_DISCONTINUITY_DEFAULT = 0.30
+    _PAPER_SOURCE_DIVERGENCE_DEFAULT = 0.20
 
-    def _paper_trade(self, market_id, side, amount, shares, action, venue):
+    def _paper_price_discontinuity_limit(self) -> float:
+        raw = os.environ.get("METAREWARD_PAPER_PRICE_DISCONTINUITY_MAX", "").strip()
+        if not raw:
+            return self._PAPER_PRICE_DISCONTINUITY_DEFAULT
+        try:
+            value = float(raw)
+        except ValueError:
+            return self._PAPER_PRICE_DISCONTINUITY_DEFAULT
+        if value <= 0 or value >= 1:
+            return self._PAPER_PRICE_DISCONTINUITY_DEFAULT
+        return value
+
+    def _paper_reference_price_yes(self, pos) -> Optional[float]:
+        last = getattr(pos, "last_price_yes", None)
+        if last is not None:
+            try:
+                last_f = float(last)
+                if 0.0 <= last_f <= 1.0:
+                    return last_f
+            except (TypeError, ValueError):
+                pass
+        shares_yes = float(getattr(pos, "shares_yes", 0.0) or 0.0)
+        shares_no = float(getattr(pos, "shares_no", 0.0) or 0.0)
+        cost_yes = float(getattr(pos, "cost_yes", 0.0) or 0.0)
+        cost_no = float(getattr(pos, "cost_no", 0.0) or 0.0)
+        if shares_yes > 0 and cost_yes > 0:
+            return max(0.001, min(cost_yes / shares_yes, 0.999))
+        if shares_no > 0 and cost_no > 0:
+            return max(0.001, min(1.0 - (cost_no / shares_no), 0.999))
+        return None
+
+    def _paper_accounting_gate_enabled(self) -> bool:
+        raw = os.environ.get("METAREWARD_PAPER_ACCOUNTING_GATE", "1").strip().lower()
+        return raw not in {"0", "false", "off", "no"}
+
+    def _paper_reconciliation_issue(self) -> Optional[dict]:
+        portfolio = getattr(self, "_paper_portfolio", None)
+        if portfolio is None:
+            return None
+        try:
+            drift = portfolio.reconcile()
+        except Exception:
+            return None
+        if not isinstance(drift, dict):
+            return None
+        return drift
+
+    def _paper_source_divergence_limit(self) -> float:
+        raw = os.environ.get("METAREWARD_PAPER_SOURCE_DIVERGENCE_MAX", "").strip()
+        if not raw:
+            return self._PAPER_SOURCE_DIVERGENCE_DEFAULT
+        try:
+            value = float(raw)
+        except ValueError:
+            return self._PAPER_SOURCE_DIVERGENCE_DEFAULT
+        if value <= 0 or value >= 1:
+            return self._PAPER_SOURCE_DIVERGENCE_DEFAULT
+        return value
+
+    @staticmethod
+    def _paper_market_price_candidate(market: dict, source: str) -> Optional[float]:
+        raw = market.get(source)
+        if raw is None:
+            return None
+        try:
+            price = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not (0.0 <= price <= 1.0):
+            return None
+        return max(min(price, 0.999), 0.001)
+
+    def _paper_resolve_yes_price(self, market: dict) -> tuple[Optional[float], Optional[str], Optional[dict]]:
+        external_yes = self._paper_market_price_candidate(market, "external_price_yes")
+        probability_yes = self._paper_market_price_candidate(market, "current_probability")
+        if external_yes is not None and probability_yes is not None:
+            delta = abs(external_yes - probability_yes)
+            limit = self._paper_source_divergence_limit()
+            if delta > limit:
+                return (
+                    external_yes,
+                    "external_price_yes",
+                    {
+                        "external_price_yes": round(external_yes, 6),
+                        "current_probability": round(probability_yes, 6),
+                        "delta": round(delta, 6),
+                        "limit": round(limit, 6),
+                    },
+                )
+            # Prefer executable venue quote when both are coherent.
+            return external_yes, "external_price_yes", None
+        if external_yes is not None:
+            return external_yes, "external_price_yes", None
+        if probability_yes is not None:
+            return probability_yes, "current_probability", None
+        return None, None, None
+
+    @staticmethod
+    def _paper_outcome_token_id(market: dict, side: str) -> Optional[str]:
+        if side == "yes":
+            token = market.get("polymarket_token_id") or market.get("yes_token_id")
+        else:
+            token = market.get("polymarket_no_token_id") or market.get("no_token_id")
+        if token is None:
+            return None
+        token_s = str(token).strip()
+        return token_s or None
+
+    @staticmethod
+    def _paper_outcome_name(market: dict, side: str) -> str:
+        outcomes = market.get("outcomes")
+        if isinstance(outcomes, list):
+            idx = 0 if side == "yes" else 1
+            if len(outcomes) > idx:
+                row = outcomes[idx]
+                if isinstance(row, dict):
+                    label = row.get("name") or row.get("label") or row.get("outcome")
+                    if label:
+                        return str(label)
+                elif isinstance(row, str) and row.strip():
+                    return row.strip()
+        return side.upper()
+
+    def _paper_note_price_yes(
+        self,
+        pos,
+        price_yes: float,
+        question: Optional[str] = None,
+        source: Optional[str] = None,
+    ) -> None:
+        try:
+            price_f = float(price_yes)
+        except (TypeError, ValueError):
+            return
+        if 0.0 <= price_f <= 1.0:
+            pos.last_price_yes = price_f
+            pos.last_price_updated_at = time.time()
+            if question:
+                pos.last_question = question
+            if source:
+                pos.last_price_source = source
+
+    def _paper_price_discontinuity(self, pos, price_yes: float, market: dict) -> Optional[dict]:
+        ref = self._paper_reference_price_yes(pos)
+        if ref is None:
+            return None
+        try:
+            current = float(price_yes)
+        except (TypeError, ValueError):
+            return None
+        status = str(market.get("status", "") or "").lower()
+        if status in {"resolved", "settled", "closed"}:
+            return None
+        limit = self._paper_price_discontinuity_limit()
+        delta = abs(current - ref)
+        if delta <= limit:
+            return None
+        return {
+            "market_id": getattr(pos, "market_id", market.get("id", "")),
+            "reference_price_yes": round(ref, 6),
+            "current_price_yes": round(current, 6),
+            "delta": round(delta, 6),
+            "limit": round(limit, 6),
+            "question": market.get("question") or getattr(pos, "last_question", None),
+            "status": market.get("status"),
+        }
+
+    def _paper_trade(self, market_id, side, amount, shares, action, venue, price: Optional[float] = None, order_type: str = "FAK"):
         """Simulate a trade using real market prices.
 
         For Polymarket venues, models the CLOB bid-ask spread so paper P&L
@@ -1468,6 +1675,29 @@ class SimmerClient:
 
         # Auto-settle any resolved paper positions before trading
         self._settle_paper_positions()
+        if self._paper_accounting_gate_enabled():
+            drift = self._paper_reconciliation_issue()
+            if drift:
+                logger.error(
+                    "Paper accounting identity failed before trade: market=%s action=%s side=%s drift=%s",
+                    market_id,
+                    action,
+                    side,
+                    drift,
+                )
+                return TradeResult(
+                    success=False,
+                    market_id=market_id,
+                    side=side,
+                    venue=venue,
+                    error=(
+                        "Paper accounting identity failed before trade; switching to reconciliation-only mode. "
+                        f"drift={drift.get('drift')}"
+                    ),
+                    simulated=True,
+                    balance=round(self._paper_portfolio.balance, 4),
+                    skip_reason="accounting_identity_failed",
+                )
 
         # Fetch current price from the venue
         try:
@@ -1485,38 +1715,118 @@ class SimmerClient:
             )
 
         market = ctx["market"]
-        raw_mid = market.get("external_price_yes") or market.get("current_probability")
-        if raw_mid is None:
-            if self.strict_marks:
-                return TradeResult(
-                    success=False, market_id=market_id, side=side,
-                    error=(
-                        "strict_marks=True: market context missing both "
-                        "external_price_yes and current_probability; "
-                        "refusing to fall back to 0.5 fill price"
-                    ),
-                    simulated=True,
-                )
-            raw_mid = 0.5
-        mid_price = float(raw_mid)
+        outcome_token_id = self._paper_outcome_token_id(market, side)
+        outcome_name = self._paper_outcome_name(market, side)
+        position_key = self._paper_portfolio.make_position_key(market_id, outcome_token_id)
+        price_yes, price_source, source_conflict = self._paper_resolve_yes_price(market)
+        if price_yes is None:
+            return TradeResult(
+                success=False, market_id=market_id, side=side,
+                error=f"No price data for market {market_id}: external_price_yes and current_probability both missing",
+                simulated=True,
+            )
+        if source_conflict:
+            logger.warning(
+                "Paper source divergence blocked trade: market=%s external_yes=%.4f probability_yes=%.4f delta=%.4f",
+                market_id,
+                source_conflict["external_price_yes"],
+                source_conflict["current_probability"],
+                source_conflict["delta"],
+            )
+            return TradeResult(
+                success=False,
+                market_id=market_id,
+                side=side,
+                venue=venue,
+                error=(
+                    "Paper source divergence: "
+                    f"external_yes={source_conflict['external_price_yes']}, "
+                    f"current_probability={source_conflict['current_probability']}, "
+                    f"delta={source_conflict['delta']} > {source_conflict['limit']}. "
+                    "Trade rejected pending quote source reconciliation."
+                ),
+                simulated=True,
+                balance=round(self._paper_portfolio.balance, 4),
+                skip_reason="price_source_divergence",
+            )
+        pos = self._paper_portfolio.get_position(market_id, outcome_token_id=outcome_token_id)
+        discontinuity = self._paper_price_discontinuity(pos, price_yes, market)
+        has_open_position = (
+            float(getattr(pos, "shares_yes", 0.0) or 0.0) > 0
+            or float(getattr(pos, "shares_no", 0.0) or 0.0) > 0
+        )
+        if discontinuity and (action == "sell" or has_open_position):
+            logger.warning(
+                "Paper price discontinuity blocked trade: market=%s ref=%.4f current=%.4f delta=%.4f",
+                market_id,
+                discontinuity["reference_price_yes"],
+                discontinuity["current_price_yes"],
+                discontinuity["delta"],
+            )
+            return TradeResult(
+                success=False,
+                market_id=market_id,
+                side=side,
+                venue=venue,
+                error=(
+                    "Paper price discontinuity: "
+                    f"reference_yes={discontinuity['reference_price_yes']}, "
+                    f"current_yes={discontinuity['current_price_yes']}, "
+                    f"delta={discontinuity['delta']} > {discontinuity['limit']}. "
+                    "Trade rejected pending quote/side reconciliation."
+                ),
+                simulated=True,
+                balance=round(self._paper_portfolio.balance, 4),
+                skip_reason="price_discontinuity",
+            )
+
+        mid_price = price_yes
         if side == "no":
             mid_price = 1.0 - mid_price
         mid_price = max(mid_price, 0.001)  # Floor to avoid division by zero
 
-        # Polymarket CLOB spread modeling — buys fill at ask, sells at bid
-        is_polymarket = venue in ("polymarket",)
-        if is_polymarket:
+        # CLOB spread modeling — buys fill at ask, sells at bid
+        use_spread = venue in ("polymarket", "sim")
+        if use_spread:
             spread_raw = market.get("spread_cents")
             if spread_raw is not None:
                 half_spread = float(spread_raw) / 100.0 / 2.0  # cents → probability
             else:
                 half_spread = self._POLY_PAPER_DEFAULT_HALF_SPREAD
-            if action == "buy":
-                fill_price = min(mid_price + half_spread, 0.999)
-            else:
-                fill_price = max(mid_price - half_spread, 0.001)
+            simulated_ask = min(mid_price + half_spread, 0.999)
+            simulated_bid = max(mid_price - half_spread, 0.001)
+            fill_price = simulated_ask if action == "buy" else simulated_bid
         else:
+            simulated_ask = mid_price
+            simulated_bid = mid_price
             fill_price = mid_price
+
+        # Exchange-like limit semantics for paper mode:
+        # - buy crosses only when simulated ask <= limit
+        # - sell crosses only when simulated bid >= limit
+        if price is not None:
+            limit_price = float(price)
+            would_cross = (simulated_ask <= limit_price) if action == "buy" else (simulated_bid >= limit_price)
+            if not would_cross:
+                return TradeResult(
+                    success=False,
+                    market_id=market_id,
+                    side=side,
+                    venue=venue,
+                    order_status="limit_not_crossed",
+                    fill_status="not_filled",
+                    skip_reason="limit_price_not_met",
+                    simulated=True,
+                    balance=round(self._paper_portfolio.balance, 4),
+                    limit_price=round(limit_price, 6),
+                    simulated_bid=round(simulated_bid, 6),
+                    simulated_ask=round(simulated_ask, 6),
+                    error=(
+                        f"Paper limit not crossed: action={action}, "
+                        f"simulated_bid={simulated_bid:.4f}, simulated_ask={simulated_ask:.4f}, "
+                        f"limit_price={limit_price:.4f}"
+                    ),
+                )
 
         if action == "buy":
             cost = amount
@@ -1528,20 +1838,147 @@ class SimmerClient:
                     simulated=True,
                     balance=round(self._paper_portfolio.balance, 4),
                 )
-            shares_filled = amount / fill_price
+            shares_filled = round(amount / fill_price, 5)
+            # Validate simulated avg_price (mirrors live trade check at line ~1395)
+            avg_price = cost / shares_filled if shares_filled > 0 else 0.0
+            if avg_price > 0 and (avg_price < 0.005 or avg_price > 0.995):
+                return TradeResult(
+                    success=False, market_id=market_id, side=side,
+                    venue=venue, simulated=True,
+                    error=f"Pricing anomaly: simulated avg_price={avg_price:.4f} is outside valid range [0.005, 0.995] "
+                          f"(fill_price={fill_price:.4f}, mid={mid_price:.4f}). Trade rejected.",
+                )
         else:
-            pos = self._paper_portfolio.get_position(market_id)
             available = getattr(pos, f"shares_{side}", 0)
             shares_filled = min(shares, available)
             if shares_filled <= 0:
+                # Position may have been auto-settled by _settle_paper_positions() above.
+                # Return success since the payout is already in the balance.
+                if market.get("status") == "resolved":
+                    return TradeResult(
+                        success=True, market_id=market_id, side=side,
+                        venue=venue, simulated=True,
+                        shares_requested=round(shares, 6),
+                        balance=round(self._paper_portfolio.balance, 4),
+                        fill_status="filled",
+                        skip_reason="position auto-settled (market resolved)",
+                    limit_price=round(float(price), 6) if price is not None else None,
+                    simulated_bid=round(simulated_bid, 6),
+                    simulated_ask=round(simulated_ask, 6),
+                    )
                 return TradeResult(
                     success=False, market_id=market_id, side=side,
                     error=f"No paper position to sell (have {available:.2f} {side} shares)",
-                    simulated=True
+                    simulated=True,
+                    limit_price=round(float(price), 6) if price is not None else None,
+                    simulated_bid=round(simulated_bid, 6),
+                    simulated_ask=round(simulated_ask, 6),
                 )
             cost = shares_filled * fill_price
 
-        self._paper_portfolio.log_trade(market_id, side, action, shares_filled, cost, fill_price, venue=venue)
+        side_attr = f"shares_{side}"
+        pre_portfolio = deepcopy(self._paper_portfolio)
+        pre_position = pre_portfolio.get_position(market_id, outcome_token_id=outcome_token_id)
+        pre_side_shares = float(getattr(pre_position, side_attr, 0.0) or 0.0)
+        pre_balance = float(pre_portfolio.balance or 0.0)
+        self._paper_portfolio.log_trade(
+            market_id,
+            side,
+            action,
+            shares_filled,
+            cost,
+            fill_price,
+            venue=venue,
+            outcome_token_id=outcome_token_id,
+            outcome_name=outcome_name,
+            position_key=position_key,
+        )
+        post_position = self._paper_portfolio.get_position(market_id, outcome_token_id=outcome_token_id)
+        post_side_shares = float(getattr(post_position, side_attr, 0.0) or 0.0)
+        post_balance = float(self._paper_portfolio.balance or 0.0)
+        expected_share_delta = shares_filled if action == "buy" else -shares_filled
+        expected_balance_delta = -cost if action == "buy" else cost
+        actual_share_delta = post_side_shares - pre_side_shares
+        actual_balance_delta = post_balance - pre_balance
+        if (
+            abs(actual_share_delta - expected_share_delta) > 1e-6
+            or abs(actual_balance_delta - expected_balance_delta) > 1e-6
+        ):
+            logger.error(
+                "Paper ledger reconciliation failed after trade: market=%s side=%s action=%s "
+                "expected_share_delta=%.6f actual_share_delta=%.6f expected_balance_delta=%.6f actual_balance_delta=%.6f",
+                market_id,
+                side,
+                action,
+                expected_share_delta,
+                actual_share_delta,
+                expected_balance_delta,
+                actual_balance_delta,
+            )
+            self._paper_portfolio = pre_portfolio
+            return TradeResult(
+                success=False,
+                market_id=market_id,
+                side=side,
+                venue=venue,
+                error=(
+                    "Paper ledger reconciliation failed: post-trade position/balance delta "
+                    "did not match fill result. Trade rolled back."
+                ),
+                simulated=True,
+                balance=round(self._paper_portfolio.balance, 4),
+                skip_reason="position_share_reconciliation_failed",
+            )
+        if self._paper_accounting_gate_enabled():
+            drift = self._paper_reconciliation_issue()
+            if drift:
+                logger.error(
+                    "Paper accounting identity failed after trade: market=%s action=%s side=%s drift=%s",
+                    market_id,
+                    action,
+                    side,
+                    drift,
+                )
+                self._paper_portfolio = pre_portfolio
+                return TradeResult(
+                    success=False,
+                    market_id=market_id,
+                    side=side,
+                    venue=venue,
+                    error=(
+                        "Paper accounting identity failed after trade; trade rolled back and "
+                        "system entered reconciliation-only mode."
+                    ),
+                    simulated=True,
+                    balance=round(self._paper_portfolio.balance, 4),
+                    skip_reason="accounting_identity_failed",
+                )
+        self._paper_note_price_yes(
+            self._paper_portfolio.get_position(market_id, outcome_token_id=outcome_token_id),
+            price_yes,
+            market.get("question"),
+            source=price_source,
+        )
+
+        if action == "sell":
+            return TradeResult(
+                success=True,
+                trade_id=f"paper_{int(_time.time())}",
+                market_id=market_id,
+                side=side,
+                venue=venue,
+                shares_sold=round(shares_filled, 6),
+                shares_requested=round(float(shares or 0.0), 6),
+                order_status="simulated",
+                cost=round(cost, 4),
+                new_price=mid_price,
+                simulated=True,
+                balance=round(self._paper_portfolio.balance, 4),
+                fill_status="filled",
+                limit_price=round(float(price), 6) if price is not None else None,
+                simulated_bid=round(simulated_bid, 6),
+                simulated_ask=round(simulated_ask, 6),
+            )
 
         return TradeResult(
             success=True,
@@ -1557,6 +1994,9 @@ class SimmerClient:
             simulated=True,
             balance=round(self._paper_portfolio.balance, 4),
             fill_status="filled",
+            limit_price=round(float(price), 6) if price is not None else None,
+            simulated_bid=round(simulated_bid, 6),
+            simulated_ask=round(simulated_ask, 6),
         )
 
     # ==========================================
@@ -1564,52 +2004,63 @@ class SimmerClient:
     # ==========================================
 
     def _get_paper_positions(self) -> List[Position]:
-        """Build Position list from in-memory paper portfolio.
-
-        When ``self.strict_marks`` is True, raises ``RuntimeError`` if any
-        open position's market context cannot be fetched or returns a
-        response missing both ``external_price_yes`` and
-        ``current_probability``.  This prevents silently reporting unrealized
-        PnL computed from the legacy 0.5 fallback mark, which corrupts the
-        reward signal for RL training and any other signal-sensitive
-        consumer.  Default (False) preserves the legacy behaviour.
-        """
+        """Build Position list from in-memory paper portfolio."""
         positions = []
-        for mid, pos in self._paper_portfolio.positions.items():
+        for _, pos in self._paper_portfolio.positions.items():
+            mid = pos.market_id
             if pos.shares_yes <= 0 and pos.shares_no <= 0:
                 continue
-            # Fetch live price for current value estimate.
-            price_yes: Optional[float] = None
-            question = mid
-            ctx_error: Optional[BaseException] = None
+            # Fetch live price for current value estimate
+            reference_price = self._paper_reference_price_yes(pos)
+            price_yes = reference_price if reference_price is not None else 0.5
+            question = getattr(pos, "last_question", None) or mid
             try:
                 ctx = self.get_market_context(mid)
-            except Exception as e:
-                ctx_error = e
-                ctx = None
-            if ctx_error is None and ctx and "market" in ctx:
-                m = ctx["market"]
-                raw = m.get("external_price_yes") or m.get("current_probability")
-                if raw is not None:
-                    price_yes = float(raw)
-                question = m.get("question", mid)
-
-            if price_yes is None:
-                if self.strict_marks:
-                    if ctx_error is not None:
-                        raise RuntimeError(
-                            f"strict_marks=True: get_market_context({mid}) "
-                            f"failed ({ctx_error!r}); refusing to mark "
-                            f"position at 0.5 fallback price"
+                if ctx and "market" in ctx:
+                    m = ctx["market"]
+                    candidate_price_yes, candidate_source, source_conflict = self._paper_resolve_yes_price(m)
+                    if source_conflict:
+                        preferred_source = getattr(pos, "last_price_source", None)
+                        if preferred_source in {"external_price_yes", "current_probability"}:
+                            preferred_price = self._paper_market_price_candidate(m, preferred_source)
+                            if preferred_price is not None:
+                                candidate_price_yes = preferred_price
+                                candidate_source = preferred_source
+                            else:
+                                candidate_price_yes = None
+                        else:
+                            candidate_price_yes = None
+                        logger.warning(
+                            "Paper valuation detected source divergence: market=%s external_yes=%.4f probability_yes=%.4f delta=%.4f",
+                            mid,
+                            source_conflict["external_price_yes"],
+                            source_conflict["current_probability"],
+                            source_conflict["delta"],
                         )
-                    raise RuntimeError(
-                        f"strict_marks=True: market_context for {mid} returned "
-                        "no usable price (external_price_yes and "
-                        "current_probability both missing); refusing to mark "
-                        "position at 0.5 fallback price"
-                    )
-                price_yes = 0.5  # legacy behaviour
-
+                    if candidate_price_yes is None:
+                        question = m.get("question", mid)
+                        continue
+                    discontinuity = self._paper_price_discontinuity(pos, candidate_price_yes, m)
+                    if discontinuity:
+                        logger.warning(
+                            "Paper valuation kept previous price after discontinuity: "
+                            "market=%s ref=%.4f current=%.4f delta=%.4f",
+                            mid,
+                            discontinuity["reference_price_yes"],
+                            discontinuity["current_price_yes"],
+                            discontinuity["delta"],
+                        )
+                    else:
+                        price_yes = candidate_price_yes
+                        self._paper_note_price_yes(
+                            pos,
+                            price_yes,
+                            m.get("question"),
+                            source=candidate_source,
+                        )
+                    question = m.get("question", mid)
+            except Exception as e:
+                logger.debug("Could not refresh paper valuation for %s: %s", mid, e)
             current_value = (pos.shares_yes * price_yes) + (pos.shares_no * (1 - price_yes))
             pnl = current_value - pos.total_cost
             positions.append(Position(
@@ -1644,19 +2095,29 @@ class SimmerClient:
                     continue
                 # Determine outcome from resolved market data
                 outcome_raw = m.get("outcome")
-                if outcome_raw is True or outcome_raw == "yes" or outcome_raw == "Yes":
+                prob = float(m.get("current_probability", 0.5))
+                if outcome_raw is True or outcome_raw == "yes" or outcome_raw == "Yes" or outcome_raw == "YES":
                     outcome = "yes"
-                elif outcome_raw is False or outcome_raw == "no" or outcome_raw == "No":
+                elif outcome_raw is False or outcome_raw == "no" or outcome_raw == "No" or outcome_raw == "NO":
                     outcome = "no"
+                elif isinstance(outcome_raw, (int, float)):
+                    outcome = "yes" if outcome_raw == 1 else "no" if outcome_raw == 0 else None
                 else:
+                    outcome = None
+
+                if outcome is None:
                     # Infer from probability (1.0 = yes, 0.0 = no)
-                    prob = float(m.get("current_probability", 0.5))
                     if prob >= 0.99:
                         outcome = "yes"
                     elif prob <= 0.01:
                         outcome = "no"
                     else:
-                        continue  # Not clearly resolved
+                        logger.warning(
+                            "Market %s is resolved but outcome is ambiguous: "
+                            "outcome_raw=%r, probability=%.4f — skipping settlement",
+                            mid, outcome_raw, prob
+                        )
+                        continue
                 self._paper_portfolio.settle(mid, outcome)
             except Exception as e:
                 logger.debug("Could not check resolution for %s: %s", mid, e)
@@ -1671,7 +2132,37 @@ class SimmerClient:
         if self._paper_portfolio is None:
             return None
         self._settle_paper_positions()
-        return self._paper_portfolio.summary()
+        summary = self._paper_portfolio.summary()
+        positions = self._get_paper_positions()
+        open_value = round(sum(float(getattr(p, "current_value", 0.0) or 0.0) for p in positions), 4)
+        open_cost_basis = round(sum(float(getattr(p, "cost_basis", 0.0) or 0.0) for p in positions), 4)
+        unrealized_pnl = round(open_value - open_cost_basis, 4)
+        cash = round(float(summary.get("cash", summary.get("balance", 0.0)) or 0.0), 4)
+        total_assets = round(cash + open_value, 4)
+        realized_trading_pnl = round(float(summary.get("realized_trading_pnl", 0.0) or 0.0), 4)
+        settlement_pnl = round(float(summary.get("settlement_pnl", 0.0) or 0.0), 4)
+        total_pnl = round(realized_trading_pnl + settlement_pnl + unrealized_pnl, 4)
+        expected_total_assets = round(float(summary.get("starting_balance", 0.0) or 0.0) + total_pnl, 4)
+        accounting_identity_gap = round(total_assets - expected_total_assets, 4)
+        accounting_errors = list(summary.get("accounting_errors", []))
+        if abs(accounting_identity_gap) >= 0.01 and "ACCOUNTING_IDENTITY_FAILED" not in accounting_errors:
+            accounting_errors.append("ACCOUNTING_IDENTITY_FAILED")
+        ledger_consistent = len(accounting_errors) == 0
+        summary["cash"] = cash
+        summary["open_position_value"] = open_value
+        summary["open_cost_basis"] = open_cost_basis
+        summary["unrealized_pnl"] = unrealized_pnl
+        summary["total_assets"] = total_assets
+        summary["realized_trading_pnl"] = realized_trading_pnl
+        summary["settlement_pnl"] = settlement_pnl
+        summary["realized_pnl"] = round(realized_trading_pnl + settlement_pnl, 4)
+        summary["total_pnl"] = total_pnl
+        summary["expected_total_assets"] = expected_total_assets
+        summary["accounting_identity_gap"] = accounting_identity_gap
+        summary["accounting_errors"] = accounting_errors
+        summary["ledger_consistent"] = ledger_consistent
+        summary["trading_allowed"] = bool(summary.get("trading_allowed", True)) and ledger_consistent
+        return summary
 
     def prepare_real_trade(
         self,
@@ -3453,9 +3944,15 @@ class SimmerClient:
                 # endpoint above is the canonical path; this fires only when the
                 # endpoint is unreachable (older server, network hiccup).
                 if side.lower() == "yes":
-                    price = market_data.get("external_price_yes") or 0.5
+                    price_raw = market_data.get("external_price_yes")
+                    if price_raw is None:
+                        price_raw = 0.5
+                    price = float(price_raw)
                 else:
-                    external_yes = market_data.get("external_price_yes") or 0.5
+                    external_raw = market_data.get("external_price_yes")
+                    if external_raw is None:
+                        external_raw = 0.5
+                    external_yes = float(external_raw)
                     price = 1.0 - external_yes
 
             # Clamp price to valid range to avoid division issues
@@ -3709,6 +4206,7 @@ class SimmerClient:
             side=data.get("side", side),
             venue="kalshi",
             shares_bought=data.get("shares_bought", 0) if not is_sell else 0,
+            shares_sold=data.get("shares_sold", 0) if is_sell else 0,
             shares_requested=data.get("shares_requested", 0),
             order_status=data.get("order_status"),
             cost=data.get("cost", 0),
@@ -3967,10 +4465,6 @@ class SimmerClient:
             - skipped: Number of approvals already in place
             - failed: Number of approvals that failed
             - details: List of per-approval results
-            - deposit_wallet_user: True if the account uses the deposit-wallet
-              pathway (approvals must be set via the dashboard instead).
-              When present and True, set/skipped/failed are all 0 and no
-              transactions are submitted.
 
         Raises:
             ValueError: If no wallet is configured
@@ -3992,24 +4486,6 @@ class SimmerClient:
                 "No signing key available. Set WALLET_PRIVATE_KEY env var, pass private_key to constructor, "
                 "or configure an OWS wallet (OWS_WALLET env var or ows_wallet constructor arg)."
             )
-
-        # SIM-1613: deposit-wallet users must set approvals via the dashboard's
-        # "Activate Trading" EIP-712 flow — EOA approvals have no effect because
-        # collateral lives in the deposit wallet, not the EOA.
-        if self._uses_deposit_wallet:
-            return {
-                "set": 0,
-                "skipped": 0,
-                "failed": 0,
-                "deposit_wallet_user": True,
-                "message": (
-                    "This account is on the Polymarket deposit-wallet pathway. "
-                    "Approvals must be set via the dashboard's 'Activate Trading' "
-                    "flow (one EIP-712 signature, no per-tx prompts). "
-                    "See https://docs.simmer.markets/wallets#deposit-wallet-approvals"
-                ),
-                "details": [],
-            }
 
         try:
             import eth_account  # noqa: F401 — early dep check; signing happens in _sign_eip1559_tx_for_broadcast
